@@ -44,10 +44,16 @@ const int STROKE_TIMEOUT = 2000; // Tempo máximo para completar as 3 pisadas (m
 const int PRESS_THRESHOLD = 90;  // % para considerar pressionado
 const int RELEASE_THRESHOLD = 10; // % para considerar solto
 
+// --- Gerenciamento de Energia (Deep Sleep) ---
+// 30 minutos em milissegundos
+#define INACTIVITY_TIMEOUT_MS (30UL * 60UL * 1000UL) 
+unsigned long lastActivityTime = 0;
+
 // --- Protótipos ---
 void updateLedStatus();
 void toggleOperatingMode();
 void checkModeSwitch(int percentValue);
+void enterDeepSleep();
 
 // --- Callback do Cliente ---
 class MyClientCallback : public BLEClientCallbacks {
@@ -164,6 +170,9 @@ void toggleOperatingMode() {
     delay(100);
   }
   updateLedStatus();
+  
+  // Reseta timer de inatividade ao trocar de modo
+  lastActivityTime = millis();
 }
 
 void checkModeSwitch(int percentValue) {
@@ -195,8 +204,32 @@ void checkModeSwitch(int percentValue) {
   }
 }
 
+void enterDeepSleep() {
+  Serial.println("Inatividade detectada (30 min). Entrando em Deep Sleep...");
+  Serial.flush(); 
+  
+  // Desliga LED
+  digitalWrite(PIN_LED, LOW);
+  
+  // Configura wakeup externo
+  // GPIO 34 (ADC) é RTC_GPIO.
+  // ext0_wakeup acorda quando o pino está em um nível lógico específico (0 ou 1).
+  // Assumindo que pedal em repouso = 0V (LOW). Então acordamos se for HIGH.
+  // Nota: Isso requer que a "pisada" gere tensão suficiente para ser lida como HIGH lógico (> ~2.5V).
+  esp_sleep_enable_ext0_wakeup(GPIO_NUM_34, 1); 
+
+  // Inicia Deep Sleep
+  esp_deep_sleep_start();
+}
+
 void setup() {
   Serial.begin(115200);
+  
+  // Imprime motivo do reset (para debug saber se acordou do sleep)
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    Serial.println("Acordou do Deep Sleep pelo Pedal!");
+  }
+
   pinMode(PIN_ADC, INPUT);
   pinMode(PIN_LED, OUTPUT);
   
@@ -222,9 +255,16 @@ void setup() {
   pBLEScan->setWindow(449);
   pBLEScan->setActiveScan(true);
   pBLEScan->start(5, false); // Scan inicial
+  
+  lastActivityTime = millis(); // Inicializa timer de atividade
 }
 
 void loop() {
+  // Verifica Inatividade para Deep Sleep
+  if (millis() - lastActivityTime > INACTIVITY_TIMEOUT_MS) {
+    enterDeepSleep();
+  }
+
   // Máquina de Estados de Conexão
   if (doConnect == true) {
     if (connectToServer()) {
@@ -258,6 +298,11 @@ void loop() {
     // Mapeamento e Calibração
     int percentValue = map(rawValue, ADC_MIN, ADC_MAX, 0, 100);
     percentValue = constrain(percentValue, 0, 100);
+
+    // Atualiza timer de inatividade se houver movimento significativo (> histerese ou pressionado)
+    if (percentValue > 5) { // Considera "ativo" se pedal estiver > 5% pressionado
+        lastActivityTime = currentMillis;
+    }
 
     // Verifica se usuário quer trocar de modo (3 pisadas)
     checkModeSwitch(percentValue);
