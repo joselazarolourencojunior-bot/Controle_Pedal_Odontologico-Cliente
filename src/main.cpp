@@ -8,6 +8,17 @@
 // --- Configurações do Hardware ---
 #define PIN_ADC 34          // Pino do Potenciômetro/Sensor Hall
 #define PIN_LED 2           // LED Built-in para status (opcional)
+#define PIN_BATTERY 35      // Pino ADC para leitura da bateria (Assumindo divisor 1:1)
+
+// --- Configurações da Bateria ---
+#define BAT_MIN_VOLTAGE 3300 // 3.3V (mV) - Limite para considerar fraca
+#define BAT_MAX_VOLTAGE 4200 // 4.2V (mV) - Carga completa
+#define BAT_READ_INTERVAL 10000 // Ler a cada 10 segundos
+// Fator de correção do ADC e Divisor de Tensão
+// ESP32 ADC lê até ~3.3V no máximo (com atenuação 11dB). 
+// Divisor 1:1 (R1=R2) divide a tensão por 2.
+// Então leitura ADC * (3.3 / 4095) * 2 = Tensão em Volts.
+// Fator = (3300 / 4095.0) * 2.0;
 
 // --- Configurações do BLE ---
 // UUIDs do Servidor (Válvula/Motor)
@@ -49,11 +60,16 @@ const int RELEASE_THRESHOLD = 10; // % para considerar solto
 #define INACTIVITY_TIMEOUT_MS (30UL * 60UL * 1000UL) 
 unsigned long lastActivityTime = 0;
 
+// --- Monitoramento de Bateria ---
+bool isLowBattery = false;
+unsigned long lastBatteryReadTime = 0;
+
 // --- Protótipos ---
 void updateLedStatus();
 void toggleOperatingMode();
 void checkModeSwitch(int percentValue);
 void enterDeepSleep();
+void checkBatteryLevel();
 
 // --- Callback do Cliente ---
 class MyClientCallback : public BLEClientCallbacks {
@@ -142,15 +158,7 @@ void updateLedStatus() {
     digitalWrite(PIN_LED, LOW);
     return;
   }
-
-  // Feedback visual do modo:
-  // Modo 0 (Progressivo): LED Aceso Fixo
-  // Modo 1 (Chave): LED Piscando (implementado no loop) ou Apagado.
-  // Vamos usar: Aceso = Progressivo, Piscando Lento = Chave.
-  if (operatingMode == 0) {
-     digitalWrite(PIN_LED, HIGH);
-  }
-  // Se for modo 1, o loop cuidará de piscar
+  // A lógica principal de piscar está no loop() agora
 }
 
 void toggleOperatingMode() {
@@ -222,6 +230,34 @@ void enterDeepSleep() {
   esp_deep_sleep_start();
 }
 
+void checkBatteryLevel() {
+  unsigned long currentMillis = millis();
+  if (currentMillis - lastBatteryReadTime >= BAT_READ_INTERVAL) {
+    lastBatteryReadTime = currentMillis;
+    
+    // Leitura do ADC da bateria
+    int rawValue = analogRead(PIN_BATTERY);
+    
+    // Conversão para milivolts
+    // Assumindo divisor de tensão 1:1 (R1=R2) -> Vbat = Vpin * 2
+    // Vpin = (rawValue / 4095.0) * 3300mV
+    // Vbat = (rawValue / 4095.0) * 3300 * 2
+    float batteryVoltage = (rawValue / 4095.0) * 3300.0 * 2.0;
+    
+    // Verifica se está abaixo do mínimo
+    if (batteryVoltage < BAT_MIN_VOLTAGE) {
+      isLowBattery = true;
+      Serial.print("Bateria Fraca! ");
+    } else {
+      isLowBattery = false;
+      Serial.print("Bateria OK. ");
+    }
+    Serial.print("Voltagem: ");
+    Serial.print(batteryVoltage);
+    Serial.println(" mV");
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   
@@ -231,6 +267,7 @@ void setup() {
   }
 
   pinMode(PIN_ADC, INPUT);
+  pinMode(PIN_BATTERY, INPUT); // Configura pino da bateria
   pinMode(PIN_LED, OUTPUT);
   
   // Recupera último modo salvo
@@ -257,9 +294,15 @@ void setup() {
   pBLEScan->start(5, false); // Scan inicial
   
   lastActivityTime = millis(); // Inicializa timer de atividade
+  
+  // Leitura inicial da bateria
+  checkBatteryLevel();
 }
 
 void loop() {
+  // Verifica Bateria periodicamente
+  checkBatteryLevel();
+
   // Verifica Inatividade para Deep Sleep
   if (millis() - lastActivityTime > INACTIVITY_TIMEOUT_MS) {
     enterDeepSleep();
@@ -279,15 +322,34 @@ void loop() {
 
   unsigned long currentMillis = millis();
 
-  // Pisca LED se estiver no modo Chave e conectado
-  if (connected && operatingMode == 1) {
-    if ((currentMillis / 500) % 2 == 0) {
+  // --- Lógica do LED (Prioridades) ---
+  // 1. Bateria Fraca: Pisca muito rápido (Strobe)
+  // 2. Conectado Modo Chave: Pisca lento
+  // 3. Conectado Modo Progressivo: Aceso
+  // 4. Desconectado: Apagado (exceto se bateria fraca, opcionalmente)
+  
+  if (isLowBattery) {
+    // Pisca rápido (200ms) alerta de bateria
+    if ((currentMillis / 100) % 2 == 0) {
       digitalWrite(PIN_LED, HIGH);
     } else {
       digitalWrite(PIN_LED, LOW);
     }
-  } else if (connected && operatingMode == 0) {
-      digitalWrite(PIN_LED, HIGH); // Garante aceso no modo progressivo
+  } else if (connected) {
+    if (operatingMode == 1) {
+      // Modo Chave: Pisca lento (1s)
+      if ((currentMillis / 500) % 2 == 0) {
+        digitalWrite(PIN_LED, HIGH);
+      } else {
+        digitalWrite(PIN_LED, LOW);
+      }
+    } else {
+      // Modo Progressivo: Aceso fixo
+      digitalWrite(PIN_LED, HIGH);
+    }
+  } else {
+    // Desconectado e bateria OK
+    digitalWrite(PIN_LED, LOW);
   }
 
   // Leitura do Sensor (sempre necessária para detectar troca de modo)
