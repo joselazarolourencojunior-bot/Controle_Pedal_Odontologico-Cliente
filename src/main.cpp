@@ -5,106 +5,122 @@
 #include <BLEAdvertisedDevice.h>
 #include <Preferences.h>
 
-// --- Configurações do Hardware ---
-#define PIN_ADC 34          // Pino do Potenciômetro/Sensor Hall
-#define PIN_LED 2           // LED Built-in para status (opcional)
-#define PIN_BATTERY 35      // Pino ADC para leitura da bateria (Assumindo divisor 1:1)
+// --- CONFIGURAÇÕES DO SERVIDOR (Válvula) ---
+// Endereço MAC do servidor (Válvula) - DEVE SER AJUSTADO PARA O SEU DISPOSITIVO
+// Use um scanner BLE no celular (nRF Connect) para descobrir o MAC da válvula
+static BLEAddress serverAddress("24:d7:eb:87:0a:e2"); // MAC DA VÁLVULA
 
-// --- Configurações da Bateria ---
-#define BAT_MIN_VOLTAGE 3300 // 3.3V (mV) - Limite para considerar fraca
-#define BAT_MAX_VOLTAGE 4200 // 4.2V (mV) - Carga completa
-#define BAT_READ_INTERVAL 10000 // Ler a cada 10 segundos
-// Fator de correção do ADC e Divisor de Tensão
-// ESP32 ADC lê até ~3.3V no máximo (com atenuação 11dB). 
-// Divisor 1:1 (R1=R2) divide a tensão por 2.
-// Então leitura ADC * (3.3 / 4095) * 2 = Tensão em Volts.
-// Fator = (3300 / 4095.0) * 2.0;
-
-// --- Configurações do BLE ---
-// UUIDs do Servidor (Válvula/Motor)
-static BLEUUID serviceUUID("4fafc201-1fb5-459e-8fcc-c5c9c331914b");
+// UUIDs do Serviço e Característica (Copiados do Servidor firmware_server_valve.ino)
+static BLEUUID serviceUUID("4fafc201-1fb5-459e-8fcc-c5c9c331914b"); 
 static BLEUUID charUUID("beb5483e-36e1-4688-b7f5-ea07361b26a8");
 
-// --- Variáveis de Controle ---
+// --- VARIÁVEIS GLOBAIS ---
 boolean doConnect = false;
 boolean connected = false;
 boolean doScan = false;
-BLEClient* pClient = nullptr;
 BLERemoteCharacteristic* pRemoteCharacteristic;
-BLEAdvertisedDevice* myDevice = nullptr;
+BLEAdvertisedDevice* myDevice;
+BLEClient* pClient = nullptr;
 
-// --- Calibração e Histerese ---
-const int ADC_MIN = 0;      // Ajustar conforme leitura mínima real
-const int ADC_MAX = 4095;   // Ajustar conforme leitura máxima real
-const int HISTERESE = 2;    // Margem de variação para evitar flood (em %)
-
-int lastSentValue = -1;
-unsigned long lastSendTime = 0;
-const int SEND_INTERVAL = 50; // Intervalo mínimo entre envios (ms)
-
-// --- Gerenciamento de Modo de Operação ---
-// 0 = Progressivo (Motor de Passo), 1 = Chave (Relé)
-int operatingMode = 0;
 Preferences preferences;
+int operatingMode = 0; // 0 = Progressivo, 1 = Chave (On/Off)
 
-// --- Detecção de "3 Pisadas Rápidas" ---
-int pedalStrokes = 0;
-unsigned long lastStrokeTime = 0;
-bool isPedalPressed = false;
-const int STROKE_TIMEOUT = 2000; // Tempo máximo para completar as 3 pisadas (ms)
-const int PRESS_THRESHOLD = 90;  // % para considerar pressionado
-const int RELEASE_THRESHOLD = 10; // % para considerar solto
+// Pinos do Pedal (Entradas)
+// (Removidos conforme solicitação: Direita, Esquerda, Cima, Baixo não existem)
 
-// --- Gerenciamento de Energia (Deep Sleep) ---
-// 30 minutos em milissegundos
-#define INACTIVITY_TIMEOUT_MS (30UL * 60UL * 1000UL) 
+// Pinos do Joystick (Analógicos)
+// ESP32 Padrão: ADC1 é necessário para usar junto com Bluetooth
+const int PIN_JOYSTICK_X = 34; // D34 (ADC1_CH6) - SEGURO
+const int PIN_JOYSTICK_Y = 35; // D35 (ADC1_CH7) - SEGURO
+
+// Estado do Pedal
+struct PedalState {
+  int joyX;
+  int joyY;
+};
+
+PedalState currentState;
 unsigned long lastActivityTime = 0;
+const unsigned long TIMEOUT_MS = 5000; // Tempo para desconectar se ocioso (opcional)
 
-// --- Monitoramento de Bateria ---
-bool isLowBattery = false;
-unsigned long lastBatteryReadTime = 0;
-
-// --- Protótipos ---
-void updateLedStatus();
-void toggleOperatingMode();
-void checkModeSwitch(int percentValue);
-void enterDeepSleep();
-void checkBatteryLevel();
-
-// --- Callback do Cliente ---
+// --- CALLBACKS BLE ---
 class MyClientCallback : public BLEClientCallbacks {
   void onConnect(BLEClient* pclient) {
     connected = true;
-    Serial.println("Conectado ao Servidor BLE!");
-    updateLedStatus();
+    Serial.println(" - onConnect");
   }
 
   void onDisconnect(BLEClient* pclient) {
     connected = false;
-    Serial.println("Desconectado!");
-    digitalWrite(PIN_LED, LOW); // Desliga LED ao desconectar
-    // Ao desconectar, sinaliza para voltar a escanear/reconectar
-    doScan = true;
+    Serial.println(" - onDisconnect");
+    // Tenta reconectar imediatamente
+    doConnect = true; 
   }
 };
 
-// --- Callback do Scanner ---
+// --- FUNÇÃO DE CONEXÃO ---
+bool connectToServer() {
+    Serial.print("Conectando a ");
+    Serial.println(myDevice->getAddress().toString().c_str());
+
+    if (pClient != nullptr) {
+        delete pClient; // Limpa cliente antigo se existir
+        pClient = nullptr;
+    }
+
+    pClient = BLEDevice::createClient();
+    if (!pClient) {
+        Serial.println("Falha ao criar cliente BLE.");
+        return false;
+    }
+
+    Serial.println(" - Cliente criado");
+    pClient->setClientCallbacks(new MyClientCallback());
+
+    // Conecta ao servidor remoto
+    if (!pClient->connect(myDevice)) {
+        Serial.println(" - Falha ao conectar ao servidor.");
+        return false;
+    }
+    Serial.println(" - Conectado ao servidor");
+
+    // Obtém referência ao serviço
+    BLERemoteService* pRemoteService = pClient->getService(serviceUUID);
+    if (pRemoteService == nullptr) {
+      // Serial.print("Falha ao encontrar serviço UUID: "); // Comentado
+      // Serial.println(serviceUUID.toString().c_str()); // Comentado
+      pClient->disconnect();
+      return false;
+    }
+    // Serial.println(" - Serviço encontrado"); // Comentado
+
+    // Obtém referência à característica
+    pRemoteCharacteristic = pRemoteService->getCharacteristic(charUUID);
+    if (pRemoteCharacteristic == nullptr) {
+      // Serial.print("Falha ao encontrar característica UUID: "); // Comentado
+      // Serial.println(charUUID.toString().c_str()); // Comentado
+      pClient->disconnect();
+      return false;
+    }
+    // Serial.println(" - Característica encontrada"); // Comentado
+
+    if(pRemoteCharacteristic->canWrite()) {
+      Serial.println(" - Pode escrever na característica");
+    }
+
+    return true;
+}
+
+// --- CALLBACK DE SCAN ---
 class MyAdvertisedDeviceCallbacks: public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice advertisedDevice) {
-    Serial.print("Dispositivo BLE Encontrado: ");
-    Serial.println(advertisedDevice.toString().c_str());
+    // Serial.print("Dispositivo BLE encontrado: ");
+    // Serial.println(advertisedDevice.toString().c_str());
 
-    // Verifica se o dispositivo encontrado tem o Service UUID que procuramos
-    if (advertisedDevice.haveServiceUUID() && advertisedDevice.is(serviceUUID)) {
-      Serial.println("Servidor Alvo Encontrado!"); 
+    // Verifica se é o nosso servidor alvo pelo MAC Address
+    if (advertisedDevice.getAddress().equals(serverAddress)) {
+      Serial.println("Servidor alvo encontrado!");
       BLEDevice::getScan()->stop();
-      
-      // Limpa dispositivo anterior se houver
-      if (myDevice != nullptr) {
-        delete myDevice;
-        myDevice = nullptr;
-      }
-      
       myDevice = new BLEAdvertisedDevice(advertisedDevice);
       doConnect = true;
       doScan = true;
@@ -112,298 +128,160 @@ class MyAdvertisedDeviceCallbacks: public BLEAdvertisedDeviceCallbacks {
   }
 };
 
-bool connectToServer() {
-  Serial.print("Conectando a ");
-  Serial.println(myDevice->getAddress().toString().c_str());
-
-  // Conecta ao servidor remoto usando o cliente global
-  if (!pClient->connect(myDevice)) {
-    Serial.println(" - Falha ao conectar ao dispositivo.");
-    return false;
-  }
-  Serial.println(" - Conectado ao servidor");
-
-  // Obtém o serviço
-  BLERemoteService* pRemoteService = pClient->getService(serviceUUID);
-  if (pRemoteService == nullptr) {
-    Serial.print(" - Falha ao encontrar o UUID do serviço: ");
-    Serial.println(serviceUUID.toString().c_str());
-    pClient->disconnect();
-    return false;
-  }
-  Serial.println(" - Serviço encontrado");
-
-  // Obtém a característica
-  pRemoteCharacteristic = pRemoteService->getCharacteristic(charUUID);
-  if (pRemoteCharacteristic == nullptr) {
-    Serial.print(" - Falha ao encontrar o UUID da característica: ");
-    Serial.println(charUUID.toString().c_str());
-    pClient->disconnect();
-    return false;
-  }
-  Serial.println(" - Característica encontrada");
-
-  // Verifica se pode escrever
-  if(pRemoteCharacteristic->canWrite()) {
-    Serial.println(" - Característica suporta escrita. Pronto!");
-  }
-
-  connected = true;
-  updateLedStatus(); // Atualiza LED ao conectar
-  return true;
-}
-
-void updateLedStatus() {
-  if (!connected) {
-    digitalWrite(PIN_LED, LOW);
-    return;
-  }
-  // A lógica principal de piscar está no loop() agora
-}
-
-void toggleOperatingMode() {
-  operatingMode = !operatingMode; // Alterna 0 <-> 1
-  
-  // Salva na memória não volátil
-  preferences.begin("pedal-config", false);
-  preferences.putInt("mode", operatingMode);
-  preferences.end();
-
-  Serial.print("Modo Alterado para: ");
-  Serial.println(operatingMode == 0 ? "Progressivo" : "Chave (On/Off)");
-
-  // Feedback visual de troca: Pisca rápido 5 vezes
-  for(int i=0; i<5; i++) {
-    digitalWrite(PIN_LED, !digitalRead(PIN_LED));
-    delay(100);
-  }
-  updateLedStatus();
-  
-  // Reseta timer de inatividade ao trocar de modo
-  lastActivityTime = millis();
-}
-
-void checkModeSwitch(int percentValue) {
-  unsigned long currentMillis = millis();
-
-  // Se passou muito tempo desde a última pisada, reseta o contador
-  if (pedalStrokes > 0 && (currentMillis - lastStrokeTime > STROKE_TIMEOUT)) {
-    pedalStrokes = 0;
-    Serial.println("Timeout de troca de modo. Resetando contador.");
-  }
-
-  // Detecta borda de subida (Pressionou)
-  if (!isPedalPressed && percentValue > PRESS_THRESHOLD) {
-    isPedalPressed = true;
-  }
-  
-  // Detecta borda de descida (Soltou) - Conta como uma "pisada completa"
-  if (isPedalPressed && percentValue < RELEASE_THRESHOLD) {
-    isPedalPressed = false;
-    pedalStrokes++;
-    lastStrokeTime = currentMillis;
-    Serial.print("Pisada detectada: ");
-    Serial.println(pedalStrokes);
-
-    if (pedalStrokes >= 3) {
-      toggleOperatingMode();
-      pedalStrokes = 0; // Reseta após trocar
-    }
-  }
-}
-
-void enterDeepSleep() {
-  Serial.println("Inatividade detectada (30 min). Entrando em Deep Sleep...");
-  Serial.flush(); 
-  
-  // Desliga LED
-  digitalWrite(PIN_LED, LOW);
-  
-  // Configura wakeup externo
-  // GPIO 34 (ADC) é RTC_GPIO.
-  // ext0_wakeup acorda quando o pino está em um nível lógico específico (0 ou 1).
-  // Assumindo que pedal em repouso = 0V (LOW). Então acordamos se for HIGH.
-  // Nota: Isso requer que a "pisada" gere tensão suficiente para ser lida como HIGH lógico (> ~2.5V).
-  esp_sleep_enable_ext0_wakeup(GPIO_NUM_34, 1); 
-
-  // Inicia Deep Sleep
-  esp_deep_sleep_start();
-}
-
-void checkBatteryLevel() {
-  unsigned long currentMillis = millis();
-  if (currentMillis - lastBatteryReadTime >= BAT_READ_INTERVAL) {
-    lastBatteryReadTime = currentMillis;
-    
-    // Leitura do ADC da bateria
-    int rawValue = analogRead(PIN_BATTERY);
-    
-    // Conversão para milivolts
-    // Assumindo divisor de tensão 1:1 (R1=R2) -> Vbat = Vpin * 2
-    // Vpin = (rawValue / 4095.0) * 3300mV
-    // Vbat = (rawValue / 4095.0) * 3300 * 2
-    float batteryVoltage = (rawValue / 4095.0) * 3300.0 * 2.0;
-    
-    // Verifica se está abaixo do mínimo
-    if (batteryVoltage < BAT_MIN_VOLTAGE) {
-      isLowBattery = true;
-      Serial.print("Bateria Fraca! ");
-    } else {
-      isLowBattery = false;
-      Serial.print("Bateria OK. ");
-    }
-    Serial.print("Voltagem: ");
-    Serial.print(batteryVoltage);
-    Serial.println(" mV");
-  }
-}
-
 void setup() {
   Serial.begin(115200);
-  
-  // Imprime motivo do reset (para debug saber se acordou do sleep)
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
-    Serial.println("Acordou do Deep Sleep pelo Pedal!");
-  }
+  delay(2000);
+  Serial.println("=== INICIANDO SETUP (BLE STANDARD) ===");
 
-  pinMode(PIN_ADC, INPUT);
-  pinMode(PIN_BATTERY, INPUT); // Configura pino da bateria
-  pinMode(PIN_LED, OUTPUT);
+  // Configuração dos Pinos
+  // (Removidos pinos digitais)
   
-  // Recupera último modo salvo
-  preferences.begin("pedal-config", true);
-  operatingMode = preferences.getInt("mode", 0); // Padrão 0
-  preferences.end();
-  
-  Serial.println("Iniciando Cliente BLE - Pedal Odontológico...");
-  Serial.print("Modo Inicial: ");
-  Serial.println(operatingMode == 0 ? "Progressivo" : "Chave (On/Off)");
+  // NVS e MAC Spoofing desativados para estabilidade
+  operatingMode = 0; // Fixa modo Progressivo
 
+  Serial.println("Iniciando Cliente BLE (Standard) - Pedal Odontológico...");
+  
   BLEDevice::init("Pedal_Cliente");
-
-  // Cria o cliente uma única vez
-  pClient = BLEDevice::createClient();
-  pClient->setClientCallbacks(new MyClientCallback());
-
-  // Configura o Scanner BLE
+  
+  // Inicia Scanner para encontrar o servidor
   BLEScan* pBLEScan = BLEDevice::getScan();
   pBLEScan->setAdvertisedDeviceCallbacks(new MyAdvertisedDeviceCallbacks());
   pBLEScan->setInterval(1349);
   pBLEScan->setWindow(449);
   pBLEScan->setActiveScan(true);
-  pBLEScan->start(5, false); // Scan inicial
-  
-  lastActivityTime = millis(); // Inicializa timer de atividade
-  
-  // Leitura inicial da bateria
-  checkBatteryLevel();
+  pBLEScan->start(5, false);
 }
 
 void loop() {
-  // Verifica Bateria periodicamente
-  checkBatteryLevel();
-
-  // Verifica Inatividade para Deep Sleep
-  if (millis() - lastActivityTime > INACTIVITY_TIMEOUT_MS) {
-    enterDeepSleep();
-  }
-
-  // Máquina de Estados de Conexão
+  // Se a flag de conexão estiver ativa, tenta conectar
   if (doConnect == true) {
-    if (connectToServer()) {
-      Serial.println("Conexão estabelecida com sucesso.");
-    } else {
-      Serial.println("Falha na conexão. Tentando novamente...");
-      // Se falhar, garante que vamos escanear novamente
-      doScan = true;
+    // Reduzindo log excessivo: só mostra que está tentando se tiver passado algum tempo
+    static unsigned long lastConnectTry = 0;
+    if (millis() - lastConnectTry > 2000) {
+      if (connectToServer()) {
+        Serial.println(">>> CONEXAO ESTABELECIDA COM SUCESSO! <<<");
+      } else {
+        // Serial.println("Falha na conexão..."); // Comentado para limpar tela
+      }
+      lastConnectTry = millis();
     }
     doConnect = false;
   }
 
-  unsigned long currentMillis = millis();
+  // --- LEITURA DOS SENSORES (Independente da Conexão) ---
+  // Leitura do Eixo X (GPIO 34)
+  currentState.joyX = analogRead(PIN_JOYSTICK_X);
+  currentState.joyY = analogRead(PIN_JOYSTICK_Y);
 
-  // --- Lógica do LED (Prioridades) ---
-  // 1. Bateria Fraca: Pisca muito rápido (Strobe)
-  // 2. Conectado Modo Chave: Pisca lento
-  // 3. Conectado Modo Progressivo: Aceso
-  // 4. Desconectado: Apagado (exceto se bateria fraca, opcionalmente)
+  // --- LÓGICA DE TROCA DE MODO: 3 TOQUES RÁPIDOS NO PEDAL (ACELERADOR) ---
+  static unsigned long lastTapTime = 0;
+  static int tapCount = 0;
+  static bool wasPressed = false;
   
-  if (isLowBattery) {
-    // Pisca rápido (200ms) alerta de bateria
-    if ((currentMillis / 100) % 2 == 0) {
-      digitalWrite(PIN_LED, HIGH);
-    } else {
-      digitalWrite(PIN_LED, LOW);
-    }
-  } else if (connected) {
-    if (operatingMode == 1) {
-      // Modo Chave: Pisca lento (1s)
-      if ((currentMillis / 500) % 2 == 0) {
-        digitalWrite(PIN_LED, HIGH);
+  // Leitura do Eixo X (GPIO 34)
+  int pedalRaw = currentState.joyX; 
+  
+  // Calibração para Tensão de 0V a 3.1V
+  const int AD_MIN = 0;    // 0V
+  const int AD_MAX = 3845; // 3.1V (Aprox no ESP32, pode variar)
+  const int DEADZONE = 150; // Zona morta inicial
+
+  // Considera "pressionado" se passar de 10% do curso
+  bool isPressedNow = (pedalRaw > (AD_MAX * 0.1)); 
+  
+  if (isPressedNow && !wasPressed) { // Borda de subida (Press)
+      unsigned long now = millis();
+      if (now - lastTapTime < 1000) { // Intervalo máximo entre toques (1s)
+          tapCount++;
       } else {
-        digitalWrite(PIN_LED, LOW);
+          tapCount = 1; // Reset se demorou muito
       }
-    } else {
-      // Modo Progressivo: Aceso fixo
-      digitalWrite(PIN_LED, HIGH);
-    }
-  } else {
-    // Desconectado e bateria OK
-    digitalWrite(PIN_LED, LOW);
-  }
-
-  // Leitura do Sensor (sempre necessária para detectar troca de modo)
-  if (currentMillis - lastSendTime >= SEND_INTERVAL) {
+      lastTapTime = now;
       
-    int rawValue = analogRead(PIN_ADC);
-    
-    // Mapeamento e Calibração
-    int percentValue = map(rawValue, ADC_MIN, ADC_MAX, 0, 100);
-    percentValue = constrain(percentValue, 0, 100);
-
-    // Atualiza timer de inatividade se houver movimento significativo (> histerese ou pressionado)
-    if (percentValue > 5) { // Considera "ativo" se pedal estiver > 5% pressionado
-        lastActivityTime = currentMillis;
-    }
-
-    // Verifica se usuário quer trocar de modo (3 pisadas)
-    checkModeSwitch(percentValue);
-
-    // Se conectado, envia dados
-    if (connected) {
-      String command = "";
-      
-      if (operatingMode == 0) { // Modo Progressivo
-        // Verifica histerese para evitar flood de dados repetidos
-        if (abs(percentValue - lastSentValue) >= HISTERESE || (percentValue == 0 && lastSentValue != 0) || (percentValue == 100 && lastSentValue != 100)) {
-          command = "P" + String(percentValue);
-          lastSentValue = percentValue;
-        }
-      } 
-      else if (operatingMode == 1) { // Modo Chave (Relé)
-        // Define limiar de acionamento (ex: 50%)
-        int switchState = (percentValue > 50) ? 100 : 0;
-        
-        if (switchState != lastSentValue) {
-           command = "C" + String(switchState);
-           lastSentValue = switchState;
-        }
+      if (tapCount >= 3) {
+          // 3 toques detectados! Troca o modo.
+          operatingMode = !operatingMode; 
+          Serial.print("MODO ALTERADO PARA: ");
+          Serial.println(operatingMode == 0 ? "PROGRESSIVO" : "ON/OFF");
+          tapCount = 0; // Reset
+          delay(1000); // Pausa para evitar detecção múltipla
       }
-
-      // Envia se houver novo comando
-      if (command != "") {
-        if (pRemoteCharacteristic->canWrite()) {
-            pRemoteCharacteristic->writeValue(command.c_str(), command.length());
-            Serial.print("Enviado: ");
-            Serial.println(command);
-            lastSendTime = currentMillis;
-        }
-      }
-    }
-  } else if(doScan && !connected){
-    // Se perdeu conexão ou falhou, reinicia o scan para reconectar
-    BLEDevice::getScan()->start(1); 
   }
+  wasPressed = isPressedNow; // Atualiza estado anterior
+
+  // Tratamento do valor bruto para envio
+  if (pedalRaw < AD_MIN) pedalRaw = AD_MIN;
+  if (pedalRaw > AD_MAX) pedalRaw = AD_MAX;
   
-  delay(10); // Pequeno delay para estabilidade do loop
+  // Aplica zona morta no início
+  int valorParaMap = pedalRaw;
+  if (valorParaMap < DEADZONE) valorParaMap = 0;
+
+  int pedalPercent = 0;
+  String dataPacket = "";
+
+  if (operatingMode == 0) { 
+       // --- MODO PROGRESSIVO (0 a 100%) ---
+       pedalPercent = map(valorParaMap, 0, AD_MAX, 0, 100);
+       if (pedalPercent < 0) pedalPercent = 0;
+       if (pedalPercent > 100) pedalPercent = 100;
+       dataPacket = "P" + String(pedalPercent);
+   } else {
+       // --- MODO CHAVE (ON/OFF) ---
+       int threshold = AD_MAX / 2; // 50%
+       if (pedalRaw > threshold) {
+           pedalPercent = 100;
+       } else {
+           pedalPercent = 0;
+       }
+       dataPacket = "C" + String(pedalPercent);
+   }
+
+  // --- LOG DE DEBUG PERIÓDICO E REATIVO ---
+   // 1. Mostra status periodicamente (a cada 2 segundos) para heartbeat
+   static unsigned long lastLogTime = 0;
+   if (millis() - lastLogTime > 2000) {
+       Serial.printf("STATUS: [ADC: %d] [Modo: %s] [Pacote: %s] [Conectado: %s]\n", 
+           currentState.joyX, 
+           operatingMode == 0 ? "PROG" : "ON/OFF", 
+           dataPacket.c_str(),
+           connected ? "SIM" : "NAO");
+       lastLogTime = millis();
+   }
+
+   // 2. Mostra status IMEDIATAMENTE se houver mudança no pacote enviado
+   static String lastSentPacket = "";
+   if (!dataPacket.equals(lastSentPacket)) {
+       Serial.println(">>> MUDANÇA DETECTADA NO PEDAL <<<");
+       Serial.printf("    ADC: %d -> ENVIANDO: %s (Modo: %s)\n", 
+           currentState.joyX, 
+           dataPacket.c_str(), 
+           operatingMode == 0 ? "Progressivo" : "On/Off");
+       Serial.println("----------------------------------------");
+       lastSentPacket = dataPacket;
+   }
+
+   // Se conectado, lê sensores e envia dados
+  if (connected) {
+    // Envia para o servidor
+    if (pRemoteCharacteristic != nullptr && pClient->isConnected()) {
+        // BLEDevice nativo usa writeValue com uint8_t*
+        pRemoteCharacteristic->writeValue((uint8_t*)dataPacket.c_str(), dataPacket.length(), false);
+        
+        // --- LOG DE DADOS ENVIADOS ---
+        Serial.print("TX BLE >> ");
+        Serial.println(dataPacket);
+        // -----------------------------
+
+        lastActivityTime = millis();
+    } else {
+        connected = false;
+        doConnect = true; // Tenta reconectar
+    }
+
+    delay(50); // Taxa de atualização ~20Hz
+  } else if(!doScan && !doConnect) {
+      // Se desconectou e não está escaneando, reinicia o scan
+      BLEDevice::getScan()->start(0); 
+  }
 }
